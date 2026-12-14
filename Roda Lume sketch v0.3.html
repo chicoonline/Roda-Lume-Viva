@@ -1,0 +1,582 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sketch v0.3 · Chico Morais</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; overflow: hidden;
+    font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  .ui { position: fixed; font-size: 11px; line-height: 1.6; letter-spacing: .04em; color: #6d6d6d;
+    transition: opacity .4s; user-select: none; }
+  body.clean .ui { opacity: 0; pointer-events: none; }
+  #credit { top: 16px; left: 18px; }
+  #key { bottom: 16px; left: 18px; }
+  #key span { color: #9a9a9a; }
+  #ctl { bottom: 16px; right: 18px; text-align: right; }
+  #ctl button { all: unset; cursor: pointer; color: #9a9a9a; display: block; margin-left: auto; }
+  #ctl button:hover, #ctl button:focus-visible { color: #fff; }
+  #status { color: #9a9a9a; }
+  #hint { left: 0; right: 0; top: 50%; transform: translateY(-50%); text-align: center; font-size: 13px;
+    color: #555; opacity: 0; transition: opacity 1.2s; letter-spacing: .08em; }
+  #heard { left: 0; right: 0; bottom: 58px; text-align: center; font-size: 13px; color: #8a8a8a;
+    opacity: 0; transition: opacity .8s; }
+  #record { left: 0; right: 0; bottom: 16px; text-align: center; color: #8a8a8a; opacity: 0; transition: opacity 1.2s; }
+  #records { top: 60px; left: 18px; right: 18px; max-height: 60vh; overflow: auto; color: #9a9a9a; display: none; }
+  #start { position: fixed; inset: 0; background: #000; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 14px; cursor: pointer; text-align: center; padding: 24px; }
+  #start .a { font-size: 22px; font-weight: 300; letter-spacing: .02em; }
+  #start .b { font-size: 12px; color: #7a7a7a; letter-spacing: .04em; max-width: 34em; line-height: 1.7; }
+  #start.err .a { color: #c9c9c9; }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+
+<div class="ui" id="credit">Chico Morais · sketch v0.3 · 14 Dec 2026<br>
+  in reference to <i>Roda Lume</i> (1968) by E. M. de Melo e Castro<br>
+  Code written with AI assistance.</div>
+
+<div class="ui" id="key"><span>solid</span> — from your voice (measured)<br>
+  <span>outlined</span> — words the machine thinks it heard (generated)</div>
+
+<div class="ui" id="ctl">
+  <div id="status"></div>
+  <button id="bAsr">[m] machine listening: off</button>
+  <button id="bLang">[l] language: portuguese</button>
+  <button id="bRec">[r] records of this visit</button>
+  <button id="bCal">[c] learn my voice (say o, a, e, i, u)</button>
+  <button id="bWhite">[w] white section</button>
+  <button id="bHide">[h] hide text</button>
+  <button id="bDbg">[d] show what it hears</button>
+</div>
+
+<div class="ui" id="hint">make a sound</div>
+<div class="ui" id="heard"></div>
+<div class="ui" id="record"></div>
+<div class="ui" id="records"></div>
+
+<div id="start">
+  <div class="a">click to start</div>
+  <div class="b">The microphone is used live. No sound and no image is recorded or sent anywhere.<br>
+    Only a one-line record of each moment stays on this page, until you close it.</div>
+</div>
+
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const cv = $('#cv'), cx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  W = innerWidth; H = innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  cx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+addEventListener('resize', resize); resize();
+const FONT = '"Helvetica Neue", Helvetica, Arial, sans-serif';
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const mapr = (v, a, b, c, d) => c + (d - c) * (v - a) / (b - a);
+
+/* ---------- audio in ---------- */
+let ac, an, td, fd, sr, ring, ringPos = 0, ringFilled = 0;
+const RING_S = 6;
+
+async function startAudio() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  ac = new (window.AudioContext || window.webkitAudioContext)();
+  await ac.resume();
+  sr = ac.sampleRate;
+  const src = ac.createMediaStreamSource(stream);
+  an = ac.createAnalyser(); an.fftSize = 2048; an.smoothingTimeConstant = 0;
+  src.connect(an);
+  td = new Float32Array(an.fftSize); fd = new Float32Array(an.frequencyBinCount);
+  ring = new Float32Array(Math.round(sr * RING_S));
+  const sp = ac.createScriptProcessor(4096, 1, 1);
+  sp.onaudioprocess = e => {
+    const x = e.inputBuffer.getChannelData(0);
+    for (let i = 0; i < x.length; i++) { ring[ringPos] = x[i]; ringPos = (ringPos + 1) % ring.length; }
+    ringFilled = Math.min(ring.length, ringFilled + x.length);
+  };
+  src.connect(sp);
+  const mute = ac.createGain(); mute.gain.value = 0;   // keeps the processor running, plays nothing
+  sp.connect(mute); mute.connect(ac.destination);
+}
+
+/* ---------- sound analysis (plain signal processing, not AI) ---------- */
+let floor = 0.003;
+function analyse() {
+  an.getFloatTimeDomainData(td);
+  let e = 0, z = 0;
+  for (let i = 0; i < td.length; i++) {
+    e += td[i] * td[i];
+    if (i && (td[i] >= 0) !== (td[i - 1] >= 0)) z++;
+  }
+  const rms = Math.sqrt(e / td.length), zcr = z / td.length;
+  floor = rms < floor ? floor * 0.9 + rms * 0.1 : floor * 0.9995 + rms * 0.0005;  // room noise follows slowly
+  const thr = Math.max(0.006, floor * 3);
+  const on = rms > thr;
+  const level = clamp((20 * Math.log10(rms + 1e-9) - 20 * Math.log10(thr)) / 30, 0, 1);
+  let pitch = 0, vowel = null;
+  if (on) {
+    pitch = detectPitch(td, sr);
+    vowel = (zcr > 0.12 && !pitch) ? 's' : detectVowel();
+  }
+  return { on, level, pitch, vowel };
+}
+
+function detectPitch(x, rate) {
+  const n = x.length >> 1, y = new Float32Array(n);
+  for (let i = 0; i < n; i++) y[i] = (x[2 * i] + x[2 * i + 1]) * 0.5;
+  const fs = rate / 2, minL = Math.floor(fs / 500), maxL = Math.min(n - 64, Math.floor(fs / 70));
+  let e0 = 0; for (let i = 0; i < n; i++) e0 += y[i] * y[i];
+  let best = 0, bl = 0;
+  for (let L = minL; L <= maxL; L++) {
+    let c = 0; for (let i = 0; i < n - L; i++) c += y[i] * y[i + L];
+    c /= (n - L);
+    if (c > best) { best = c; bl = L; }
+  }
+  return best / (e0 / n + 1e-12) > 0.45 && bl ? fs / bl : 0;
+}
+
+// rough vowel guess from the two lowest resonances of the voice (formants)
+const VOWELS = { i: [290, 2250], e: [470, 1900], a: [740, 1250], o: [490, 880], u: [330, 790] };
+function detectVowel() {
+  an.getFloatFrequencyData(fd);
+  const binHz = sr / an.fftSize, n = fd.length;
+  const mag = new Float32Array(n);
+  for (let i = 0; i < n; i++) mag[i] = Math.pow(10, fd[i] / 20);
+  const k = Math.max(2, Math.round(90 / binHz)), env = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    let s = 0, c = 0;
+    for (let j = i - k; j <= i + k; j++) if (j >= 0 && j < n) { s += mag[j]; c++; }
+    env[i] = s / c;
+  }
+  const peak = (lo, hi) => {
+    let b = -1, bi = 0;
+    for (let i = Math.floor(lo / binHz); i <= Math.ceil(hi / binHz) && i < n; i++) if (env[i] > b) { b = env[i]; bi = i; }
+    return bi * binHz;
+  };
+  if (templates) {   // learned from this person's own o, a, e, i, u
+    const v = bandVector(); let bk = null, bd = 1e9;
+    for (const k in templates) { let d = 0; const t = templates[k]; for (let b = 0; b < NB; b++) d += (v[b] - t[b]) ** 2; if (d < bd) { bd = d; bk = k; } }
+    return bk;
+  }
+  const envE = env.map((x, i) => x * Math.max(0.3, i * binHz / 1000));   // pre-emphasis: lifts the higher resonance, which low voices hide
+  const peakE = (lo, hi) => { let b = -1, bi = 0; for (let i = Math.floor(lo / binHz); i <= Math.ceil(hi / binHz) && i < n; i++) if (envE[i] > b) { b = envE[i]; bi = i; } return bi * binHz; };
+  const f1 = peak(220, 950), f2 = peakE(Math.max(f1 + 250, 650), 2700);
+  let best = 'o', bd = 1e9;
+  for (const v in VOWELS) {
+    const d = Math.log(f1 / VOWELS[v][0]) ** 2 + Math.log(f2 / VOWELS[v][1]) ** 2;
+    if (d < bd) { bd = d; best = v; }
+  }
+  return best;
+}
+
+/* ---------- learning a voice: band energies, compared with this person's own vowels ---------- */
+const NB = 24;
+let templates = null, calib = null;
+try { const t = JSON.parse(localStorage.getItem('rl_templates') || 'null'); if (t) { templates = {}; for (const k in t) templates[k] = Float32Array.from(t[k]); } } catch (e) {}
+function bandVector() {
+  const binHz = sr / an.fftSize, v = new Float32Array(NB), lo = Math.log(150), hi = Math.log(4000);
+  for (let b = 0; b < NB; b++) {
+    const f0 = Math.exp(lo + (hi - lo) * b / NB), f1 = Math.exp(lo + (hi - lo) * (b + 1) / NB);
+    let s = 0, c = 0;
+    for (let i = Math.floor(f0 / binHz); i <= Math.ceil(f1 / binHz); i++) { s += Math.max(-140, fd[i]); c++; }
+    v[b] = s / c;
+  }
+  let mean = 0; for (let b = 0; b < NB; b++) mean += v[b]; mean /= NB;
+  for (let b = 0; b < NB; b++) v[b] -= mean;
+  return v;
+}
+const CAL_V = ['o', 'a', 'e', 'i', 'u'], CAL_N = 45;
+function startCalib() { if (!an) { setTimeout(startCalib, 300); return; } calib = { k: 0, vecs: [], t0: now + 0.8, got: {}, quiet: false }; setStatus(''); }
+function calibStep(a) {
+  if (now >= calib.t0 && !a.on) calib.quiet = true;   // wait for a breath before the next vowel
+  if (now >= calib.t0 && calib.quiet && a.on) { an.getFloatFrequencyData(fd); calib.vecs.push(bandVector()); }
+  if (calib.vecs.length >= CAL_N || now - calib.t0 > 7) {
+    const v = CAL_V[calib.k];
+    if (calib.vecs.length >= 15) { const t = new Float32Array(NB); for (const x of calib.vecs) for (let b = 0; b < NB; b++) t[b] += x[b] / calib.vecs.length; calib.got[v] = t; }
+    calib.k++; calib.vecs = []; calib.t0 = now + 0.8; calib.quiet = false;
+    if (calib.k >= CAL_V.length) {
+      if (Object.keys(calib.got).length >= 3) {
+        templates = calib.got;
+        try { const o = {}; for (const k in templates) o[k] = [...templates[k]]; localStorage.setItem('rl_templates', JSON.stringify(o)); } catch (e) {}
+        setStatus('learned your voice: ' + Object.keys(templates).join(' '));
+      } else setStatus('not enough sound to learn; press c to try again');
+      calib = null;
+    }
+  }
+}
+function drawCalib() {
+  const v = CAL_V[calib.k], md = Math.min(W, H), wait = now < calib.t0;
+  cx.globalCompositeOperation = 'source-over'; cx.shadowBlur = 0;
+  cx.fillStyle = white ? '#000' : '#fff'; cx.globalAlpha = wait ? 0.35 : 1;
+  cx.font = '500 ' + Math.round(md * 0.22) + 'px ' + FONT; cx.textAlign = 'center'; cx.textBaseline = 'middle';
+  cx.fillText(v, W / 2, H / 2);
+  cx.strokeStyle = cx.fillStyle; cx.lineWidth = 2; cx.beginPath();
+  cx.arc(W / 2, H / 2, md * 0.24, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * calib.vecs.length / CAL_N); cx.stroke();
+  cx.globalAlpha = 1; cx.font = '13px ' + FONT; cx.fillStyle = '#8a8a8a';
+  cx.fillText('say \u201C' + v + '\u201D and hold it until the circle closes', W / 2, H / 2 + md * 0.31);
+}
+
+/* ---------- the white section (as in the 1986 version, about 1:45–2:20): solid black shapes on white, cut out where they overlap ---------- */
+let white = false, whiteAuto = false, panel = null;
+function enterWhite(auto) {
+  white = true; whiteAuto = auto; whiteSince = now; loud = 0;
+  const md = Math.min(W, H);
+  panel = { kind: ['square', 'frame', 'square', 'none'][Math.floor(Math.random() * 4)], h: (0.3 + Math.random() * 0.1) * md };
+  if (session) session.white = true;
+}
+function exitWhite() { white = false; panel = null; soundSinceWhite = 0; loud = 0; }
+function drawPanel() {
+  if (!panel || panel.kind === 'none') return;
+  const h = panel.h; cx.fillStyle = '#000'; cx.beginPath();
+  cx.rect(W / 2 - h, H / 2 - h, 2 * h, 2 * h);
+  if (panel.kind === 'frame') cx.rect(W / 2 - h * 0.62, H / 2 - h * 0.62, h * 1.24, h * 1.24);
+  cx.fill('evenodd');
+}
+// solid forms: o = discs and rings in a row; a = triangles; e = a square inside a square; i = bars; u = a keyhole
+function solidPath(m, k, p) {
+  const s = m.s, x0 = m.x, y0 = m.y;
+  cx.beginPath();
+  if (m.kind === 'o') {
+    const r = 0.42 * s * p, x = x0 + ((k % 3) - 1) * 2.4 * 0.42 * s;
+    cx.arc(x, y0, Math.max(0.5, r), 0, Math.PI * 2); return k % 2 ? 'ring' : 'fill';
+  }
+  if (m.kind === 'i') {
+    const w = 0.2 * s, hgt = 1.7 * s * p, x = x0 + (k === 0 ? 0 : (k % 2 ? 1 : -1) * 0.55 * s * Math.ceil(k / 2));
+    cx.rect(x - w / 2, y0 + 0.85 * s - hgt, w, hgt); return 'fill';
+  }
+  if (m.kind === 'a') {
+    const f = Math.pow(0.66, k), flip = k % 2 ? -1 : 1, base = y0 + 0.85 * s * f * flip, top = base - 1.75 * s * f * p * flip, hw = 0.62 * s * f * p;
+    cx.moveTo(x0, top); cx.lineTo(x0 - hw, base); cx.lineTo(x0 + hw, base); cx.closePath(); return 'fill';
+  }
+  if (m.kind === 'e') {
+    const h = 0.85 * s * Math.pow(0.62, k) * p;
+    cx.rect(x0 - h, y0 - h, 2 * h, 2 * h); cx.rect(x0 - h * 0.6, y0 - h * 0.6, h * 1.2, h * 1.2); return 'evenodd';
+  }
+  // u: a keyhole, the circle first, then the triangle under it
+  const f = Math.pow(0.66, k), r = 0.34 * s * f * Math.min(1, p * 2), tp = Math.max(0, p * 2 - 1);
+  cx.arc(x0, y0 - 0.3 * s * f, Math.max(0.5, r), 0, Math.PI * 2);
+  if (tp > 0) { cx.moveTo(x0, y0 - 0.25 * s * f); cx.lineTo(x0 - 0.5 * s * f * tp, y0 - 0.25 * s * f + 1.1 * s * f * tp); cx.lineTo(x0 + 0.5 * s * f * tp, y0 - 0.25 * s * f + 1.1 * s * f * tp); cx.closePath(); }
+  return 'fill';
+}
+
+/* ---------- shapes ---------- */
+// each shape: strokes in unit space (1 = the shape's size), drawn up to a fraction of its total length
+function strokesFor(kind, part, m) {
+  const f = Math.pow(0.72, part);
+  const S = pts => pts.map(([x, y]) => [x * f, y * f]);
+  if (kind === 'o') {
+    const p = [];
+    for (let i = 0; i <= 96; i++) { const a = m.a0 + i / 96 * Math.PI * 2; p.push([Math.cos(a) * 0.9, Math.sin(a) * 0.9]); }
+    return [S(p)];
+  }
+  if (kind === 'u') {
+    const p = [[-0.5, -0.75], [-0.5, 0.2]];
+    for (let i = 1; i <= 40; i++) { const a = Math.PI - i / 40 * Math.PI; p.push([Math.cos(a) * 0.5, 0.2 + Math.sin(a) * 0.5]); }
+    p.push([0.5, -0.75]);
+    return [S(p)];
+  }
+  if (kind === 'a') {
+    if (part === 0) return [[[0, -0.85], [-0.6, 0.85]], [[0, -0.85], [0.6, 0.85]], [[-0.32, 0.15], [0.32, 0.15]]];
+    const a = m.extra[part - 1] || 0, r = 0.95;
+    return [[[Math.cos(a) * r, Math.sin(a) * r], [-Math.cos(a) * r, -Math.sin(a) * r]]];
+  }
+  if (kind === 'e') {
+    return [S([[-0.45, -0.8], [-0.45, 0.8]]), S([[-0.45, -0.8], [0.45, -0.8]]),
+            S([[-0.45, 0], [0.3, 0]]), S([[-0.45, 0.8], [0.45, 0.8]])];
+  }
+  // 'i': a line growing upwards, then parallel lines beside it
+  const dx = part === 0 ? 0 : (part % 2 ? 1 : -1) * 0.22 * Math.ceil(part / 2);
+  return [[[dx, 0.85], [dx, -0.85]]];
+}
+
+function drawStrokes(m, strokes, frac) {
+  let total = 0;
+  const lens = strokes.map(s => { let L = 0; for (let i = 1; i < s.length; i++) L += Math.hypot(s[i][0] - s[i - 1][0], s[i][1] - s[i - 1][1]); total += L; return L; });
+  let left = frac * total;
+  cx.beginPath();
+  for (let k = 0; k < strokes.length && left > 0; k++) {
+    const s = strokes[k];
+    cx.moveTo(m.x + s[0][0] * m.s, m.y + s[0][1] * m.s);
+    for (let i = 1; i < s.length && left > 0; i++) {
+      const seg = Math.hypot(s[i][0] - s[i - 1][0], s[i][1] - s[i - 1][1]);
+      const t = Math.min(1, left / (seg || 1e-9));
+      const x = s[i - 1][0] + (s[i][0] - s[i - 1][0]) * t, y = s[i - 1][1] + (s[i][1] - s[i - 1][1]) * t;
+      cx.lineTo(m.x + x * m.s, m.y + y * m.s);
+      left -= seg;
+    }
+    void lens;
+  }
+  cx.stroke();
+}
+
+const marks = [], dots = [], words = [];
+const GROW_S = 2.2;   // seconds of holding a sound to finish one shape
+let debug = false, lastA = null;
+let now = 0, lume = 0, lastSoundT = -99, loud = 0, inv = 0, levelAvg = 0.4, soundSinceWhite = 0, whiteSince = 0, voicedT = 0;   // inv: a held shout turns the field white, as in the 1986 stills
+
+function newMark(kind, pitch) {
+  const md = Math.min(W, H);
+  const s = pitch ? clamp(mapr(Math.log(pitch), Math.log(80), Math.log(400), 0.34, 0.12), 0.1, 0.36) * md : 0.26 * md;
+  const j = marks.length ? 0.14 * md : 0;
+  const m = { kind, x: W / 2 + (Math.random() - 0.5) * 2 * j, y: H / 2 + (Math.random() - 0.5) * 2 * j, s,
+    parts: [0], a0: Math.random() * Math.PI * 2, extra: [], released: 0, solid: white };
+  marks.push(m);
+  if (session) session.shapes[kind] = (session.shapes[kind] || 0) + 1;
+  return m;
+}
+function grow(m, dt, level) {
+  const i = m.parts.length - 1;
+  m.parts[i] = Math.min(1, m.parts[i] + dt / GROW_S * (0.6 + 0.8 * level));
+  if (m.parts[i] >= 1 && m.parts.length < 6) { m.parts.push(0); if (m.kind === 'a') m.extra.push(Math.random() * Math.PI); }
+}
+function spawnDot(letter) {
+  const md = Math.min(W, H), a = Math.random() * Math.PI * 2, r = Math.sqrt(Math.random()) * 0.38 * md;
+  dots.push({ x: W / 2 + Math.cos(a) * r, y: H / 2 + Math.sin(a) * r, born: now, letter });
+}
+
+/* ---------- sound segments ---------- */
+let seg = null;
+function topVote(v) { let b = null, n = -1; for (const k in v) if (v[k] > n) { n = v[k]; b = k; } return b; }
+function median(a) { if (!a.length) return 0; const s = [...a].sort((x, y) => x - y); return s[s.length >> 1]; }
+
+function update(dt, a) {
+  if (a.on) {
+    lastSoundT = now;
+    lume = Math.max(lume, 0.25 + 0.75 * a.level);
+    voicedT += dt;
+    levelAvg = voicedT < 4 ? levelAvg * 0.95 + a.level * 0.05 : levelAvg * 0.995 + a.level * 0.005;   // how loud this person usually is
+    loud = voicedT > 6 && a.level > Math.max(0.6, levelAvg + 0.2) ? loud + dt : Math.max(0, loud - dt * 2);
+    if (!white) soundSinceWhite += dt;
+    if (!session) session = { start: new Date(), sound: 0, shapes: {}, heard: [] };
+    session.sound += dt;
+    if (!seg) seg = { start: now, lastOn: now, votes: {}, pitches: [], mark: null, lastAsr: now };
+    seg.lastOn = now;
+    if (a.vowel) seg.votes[a.vowel] = (seg.votes[a.vowel] || 0) + 1;
+    if (a.pitch) seg.pitches.push(a.pitch);
+    const held = now - seg.start;
+    if (!seg.mark && held > 0.32) {
+      const v = topVote(seg.votes);
+      if (!white && v !== 's' && soundSinceWhite > 10) enterWhite(true);   // after a while of sound, the next held sound opens the white section, as the 1986 version does halfway
+      seg.mark = v === 's' ? 'scatter' : newMark(v || 'o', median(seg.pitches));
+    }
+    if (seg.mark === 'scatter') { if (Math.random() < 0.35) spawnDot(null); }
+    else if (seg.mark) grow(seg.mark, dt, a.level);
+    if (held - (seg.lastAsr - seg.start) > 4.5) { seg.lastAsr = now; transcribe(4.5); }
+  } else {
+    lume *= Math.exp(-dt / 2.0);   // the fire goes out in silence
+    loud = Math.max(0, loud - dt * 2);
+    if (seg && now - seg.lastOn > 0.18) {
+      const dur = seg.lastOn - seg.start;
+      if (!seg.mark) {
+        const v = topVote(seg.votes);
+        const n = 1 + Math.floor(Math.random() * 3);
+        for (let i = 0; i < n; i++) spawnDot(v && v !== 's' && Math.random() < 0.5 ? v : null);
+      } else if (seg.mark !== 'scatter') seg.mark.released = now;
+      if (dur > 0.5) transcribe(Math.min(RING_S - 0.5, dur + 0.6));
+      seg = null;
+    }
+  }
+}
+
+/* ---------- machine listening (generative AI: a small speech-to-text model, run on this computer) ---------- */
+let asr = null, asrState = 'off', asrBusy = false;
+const LANGS = ['portuguese', 'english', 'auto'];
+let langI = 0;
+
+async function loadASR() {
+  if (asr) { asrState = asrState === 'on' ? 'paused' : 'on'; ui(); return; }
+  asrState = 'loading'; ui();
+  try {
+    const T = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3');
+    T.env.allowLocalModels = false;
+    if (location.protocol === 'file:') T.env.useBrowserCache = false;   // a page opened from a file has no browser cache to keep the model in
+    asr = await T.pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny', {
+      progress_callback: p => {
+        if (p.status === 'progress' && p.total) setStatus('loading the speech model (once): ' + Math.round(p.loaded / 1e6) + ' of ' + Math.round(p.total / 1e6) + ' MB');
+      } });
+    asrState = 'on'; setStatus('');
+  } catch (e) {
+    console.error(e); asrState = 'error'; setStatus('the speech model could not load (needs the internet once)');
+  }
+  ui();
+}
+
+function grab(secs) {
+  const n = Math.min(ringFilled, Math.round(secs * sr));
+  const x = new Float32Array(n);
+  let p = (ringPos - n + ring.length) % ring.length;
+  for (let i = 0; i < n; i++) { x[i] = ring[p]; p = (p + 1) % ring.length; }
+  const r = sr / 16000, m = Math.floor(n / r), y = new Float32Array(m), w = Math.max(1, Math.round(r));
+  for (let i = 0; i < m; i++) { const k = Math.floor(i * r); let s = 0; for (let j = 0; j < w; j++) s += x[k + j] || 0; y[i] = s / w; }
+  return y;
+}
+
+function transcribe(secs) {
+  if (asrState !== 'on' || asrBusy || !ringFilled) return;
+  const audio = grab(secs);
+  asrBusy = true;
+  const opts = { task: 'transcribe' };
+  if (LANGS[langI] !== 'auto') opts.language = LANGS[langI];
+  asr(audio, opts).then(out => heard((out && out.text) || ''))
+    .catch(e => console.error(e)).finally(() => { asrBusy = false; });
+}
+
+function heard(text) {
+  const t = text.trim();
+  const ws = t.toLowerCase().replace(/[^\p{L}\s]/gu, ' ').split(/\s+/).filter(Boolean);
+  if (!ws.length) return;
+  if (session) session.heard.push(t);
+  const el = $('#heard');
+  el.textContent = 'the machine heard (generated): “' + t + '”';
+  el.style.opacity = 1; clearTimeout(el._t); el._t = setTimeout(() => el.style.opacity = 0, 5000);
+  ws.slice(0, 3).forEach((w, i) => setTimeout(() => spawnWord(w), i * 500));
+}
+
+function spawnWord(w) {
+  const md = Math.min(W, H);
+  words.push({ chars: [...w], born: now, R: (0.3 + Math.random() * 0.08) * md, rot: Math.random() * Math.PI * 2,
+    nextMut: now + 1.4, muts: 0, size: Math.max(18, 0.05 * md) });
+}
+const SWAP = 'aeioulmrdcfgvbsnt';
+function mutate(wd) {   // one letter at a time, as the score's words turn into one another
+  const c = wd.chars, r = Math.random();
+  if (r < 0.55 || c.length < 3) c[Math.floor(Math.random() * c.length)] = SWAP[Math.floor(Math.random() * SWAP.length)];
+  else if (r < 0.8) c.splice(Math.floor(Math.random() * c.length), 1);
+  else { const i = Math.floor(Math.random() * (c.length - 1)); [c[i], c[i + 1]] = [c[i + 1], c[i]]; }
+}
+
+/* ---------- records: the only thing kept (paradata), on this page only ---------- */
+let session = null;
+const records = [];
+const NAMES = { o: 'circle', u: 'u', a: 'a', e: 'e', i: 'line' };
+function closeSession() {
+  const s = session; session = null;
+  const shapes = Object.entries(s.shapes).map(([k, n]) => n + ' ' + NAMES[k] + (n > 1 && k === 'o' ? 's' : '')).join(', ') || 'no shapes';
+  const time = s.start.toTimeString().slice(0, 8);
+  const line = time + ' · ' + Math.round(s.sound) + ' s of sound · ' + shapes + (s.white ? ' · white section' : '') + ' · heard: ' +
+    (s.heard.length ? s.heard.map(h => '“' + h + '”').join(' ') + ' (generated)' : 'nothing');
+  records.push(line);
+  const el = $('#record'); el.textContent = line; el.style.opacity = 1;
+  clearTimeout(el._t); el._t = setTimeout(() => el.style.opacity = 0, 7000);
+  $('#records').innerHTML = records.map(r => '<div>' + r.replace(/</g, '&lt;') + '</div>').join('');
+}
+
+/* ---------- drawing ---------- */
+function frame(tms) {
+  const t = tms / 1000, dt = Math.min(0.05, t - now || 0.016); now = t;
+  if (an) { lastA = analyse(); if (calib) calibStep(lastA); else update(dt, lastA); }
+  if (!white && loud > 0.5) enterWhite(true);          // a sound clearly louder than your usual cuts to white
+  if (white && whiteAuto && an && (now - lastSoundT > 3 || (now - whiteSince > 20 && now - lastSoundT > 0.8))) exitWhite();
+  inv = white ? 1 : 0;
+  cx.globalCompositeOperation = 'source-over';
+  cx.fillStyle = white ? '#fff' : '#000'; cx.fillRect(0, 0, W, H);
+  if (white) drawPanel();
+  cx.globalCompositeOperation = white ? 'difference' : 'source-over';   // on white the shapes print black, on the black square they cut out white
+  cx.lineCap = 'round'; cx.lineJoin = 'round';
+  cx.shadowColor = 'rgba(255,255,255,0.85)'; cx.shadowBlur = white ? 0 : 14 * lume;
+
+  for (let k = marks.length - 1; k >= 0; k--) {
+    const m = marks[k];
+    const fade = m.released ? Math.exp(-(now - m.released) / 2.6) : 1;
+    const al = fade * (0.2 + 0.8 * lume);
+    if (m.released && al < 0.01) { marks.splice(k, 1); continue; }
+    const alS = m.solid && white ? (al > 0.3 ? 1 : 0) : al;   // in the white section shapes are fully black or gone, like its hard cuts
+    if (alS === 0) continue;
+    cx.strokeStyle = 'rgba(255,255,255,' + alS.toFixed(3) + ')';
+    cx.lineWidth = 2;
+    if (m.solid) {
+      cx.fillStyle = cx.strokeStyle;
+      m.parts.forEach((p, i) => {
+        if (p <= 0) return;
+        const how = solidPath(m, i, p);
+        if (how === 'ring' || !white) { cx.lineWidth = how === 'ring' && white ? Math.max(3, 0.05 * m.s) : 2; cx.stroke(); }
+        else cx.fill(how === 'evenodd' ? 'evenodd' : 'nonzero');
+      });
+    } else m.parts.forEach((p, i) => { if (p > 0) drawStrokes(m, strokesFor(m.kind, i, m), p); });
+    if (m.kind === 'i' && m.parts[0] >= 1) {   // the dot of the i
+      cx.fillStyle = cx.strokeStyle; cx.beginPath(); cx.arc(m.x, m.y - 1.05 * m.s, 2.6, 0, Math.PI * 2); cx.fill();
+    }
+  }
+
+  for (let k = dots.length - 1; k >= 0; k--) {
+    const d = dots[k], al = Math.exp(-(now - d.born) / 1.6) * (0.2 + 0.8 * lume);
+    if (al < 0.01) { dots.splice(k, 1); continue; }
+    cx.fillStyle = 'rgba(255,255,255,' + al.toFixed(3) + ')';
+    if (d.letter) { cx.font = '500 28px ' + FONT; cx.textAlign = 'center'; cx.textBaseline = 'middle'; cx.fillText(d.letter, d.x, d.y); }
+    else { cx.beginPath(); cx.arc(d.x, d.y, 2.4, 0, Math.PI * 2); cx.fill(); }
+  }
+
+  cx.shadowBlur = white ? 0 : 6 * lume;
+  for (let k = words.length - 1; k >= 0; k--) {
+    const w = words[k], age = now - w.born;
+    if (now > w.nextMut && w.muts < 4) { mutate(w); w.muts++; w.nextMut = now + 1.2; }
+    const end = w.muts >= 4 ? Math.exp(-(now - w.nextMut) / 1.5) : 1;
+    const al = clamp(age / 0.6, 0, 1) * end * (0.15 + 0.85 * lume);
+    if ((w.muts >= 4 && al < 0.01) || age > 14) { words.splice(k, 1); continue; }
+    w.rot += dt * 0.18;
+    cx.strokeStyle = 'rgba(255,255,255,' + al.toFixed(3) + ')';
+    cx.lineWidth = 1;
+    cx.font = '300 ' + Math.round(w.size) + 'px ' + FONT; cx.textAlign = 'center'; cx.textBaseline = 'middle';
+    const step = (w.size * 1.05) / w.R;
+    w.chars.forEach((ch, i) => {
+      const a = w.rot + (i - (w.chars.length - 1) / 2) * step;
+      cx.save(); cx.translate(W / 2 + Math.cos(a) * w.R, H / 2 + Math.sin(a) * w.R); cx.rotate(a + Math.PI / 2);
+      cx.strokeText(ch, 0, 0); cx.restore();
+    });
+  }
+  cx.shadowBlur = 0;
+  cx.globalCompositeOperation = 'source-over';
+  if (calib) drawCalib();
+  if (debug && lastA) {   // what the sound analysis hears right now
+    cx.fillStyle = '#9a9a9a'; cx.font = '12px ' + FONT; cx.textAlign = 'center'; cx.textBaseline = 'alphabetic';
+    cx.fillText((lastA.on ? 'sound' : 'silence') + ' · level ' + lastA.level.toFixed(2) + ' · pitch ' + (lastA.pitch ? Math.round(lastA.pitch) + ' Hz' : '–') + ' · vowel guess ' + (lastA.vowel || '–'), W / 2, 86);
+  }
+
+  if (session && !seg && !calib && lume < 0.02 && !marks.length && !dots.length && !words.length && now - lastSoundT > 1) closeSession();
+  $('#hint').style.opacity = an && !calib && now - lastSoundT > 5 && !marks.length ? 1 : 0;
+  requestAnimationFrame(frame);
+}
+
+/* ---------- controls ---------- */
+function setStatus(s) { $('#status').textContent = s; }
+function ui() {
+  const lab = { off: 'off', loading: 'loading…', on: 'on', paused: 'paused', error: 'could not load' }[asrState];
+  $('#bAsr').textContent = '[m] machine listening: ' + lab;
+  $('#bLang').textContent = '[l] language: ' + LANGS[langI];
+}
+$('#bAsr').onclick = () => loadASR();
+$('#bLang').onclick = () => { langI = (langI + 1) % LANGS.length; ui(); };
+$('#bRec').onclick = () => { const r = $('#records'); r.style.display = r.style.display === 'block' ? 'none' : 'block'; };
+$('#bHide').onclick = () => document.body.classList.toggle('clean');
+$('#bDbg').onclick = () => { debug = !debug; };
+$('#bCal').onclick = () => startCalib();
+$('#bWhite').onclick = () => { if (white) exitWhite(); else enterWhite(false); };
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === 'm') $('#bAsr').click(); else if (k === 'l') $('#bLang').click();
+  else if (k === 'r') $('#bRec').click(); else if (k === 'h') $('#bHide').click();
+  else if (k === 'd') $('#bDbg').click(); else if (k === 'c') $('#bCal').click(); else if (k === 'w') $('#bWhite').click();
+});
+
+$('#start').onclick = async () => {
+  try {
+    await startAudio();
+    $('#start').remove();
+  } catch (e) {
+    console.error(e);
+    $('#start').classList.add('err');
+    $('#start .a').textContent = 'the microphone is not available';
+    $('#start .b').textContent = 'Allow the microphone for this page in the browser (Chrome works best), then reload.';
+  }
+};
+ui();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
