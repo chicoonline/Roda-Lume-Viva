@@ -84,25 +84,39 @@ let ac, an, td, fd, sr, ring, ringPos = 0, ringFilled = 0;
 const RING_S = 6;
 
 async function startAudio() {
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
-  ac = new (window.AudioContext || window.webkitAudioContext)();
-  await ac.resume();
-  sr = ac.sampleRate;
-  const src = ac.createMediaStreamSource(stream);
-  an = ac.createAnalyser(); an.fftSize = 2048; an.smoothingTimeConstant = 0;
-  src.connect(an);
-  td = new Float32Array(an.fftSize); fd = new Float32Array(an.frequencyBinCount);
-  ring = new Float32Array(Math.round(sr * RING_S));
-  const sp = ac.createScriptProcessor(4096, 1, 1);
-  sp.onaudioprocess = e => {
-    const x = e.inputBuffer.getChannelData(0);
-    for (let i = 0; i < x.length; i++) { ring[ringPos] = x[i]; ringPos = (ringPos + 1) % ring.length; }
-    ringFilled = Math.min(ring.length, ringFilled + x.length);
-  };
-  src.connect(sp);
-  const mute = ac.createGain(); mute.gain.value = 0;   // keeps the processor running, plays nothing
-  sp.connect(mute); mute.connect(ac.destination);
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!navigator.mediaDevices?.getUserMedia || !AudioContextClass) {
+    throw new Error('Audio capture is not supported in this browser.');
+  }
+  ac = new AudioContextClass();
+  let stream;
+  try {
+    const [audioStream] = await Promise.all([
+      navigator.mediaDevices.getUserMedia({ audio: true }),
+      ac.resume()
+    ]);
+    stream = audioStream;
+    sr = ac.sampleRate;
+    const src = ac.createMediaStreamSource(stream);
+    an = ac.createAnalyser(); an.fftSize = 2048; an.smoothingTimeConstant = 0;
+    src.connect(an);
+    td = new Float32Array(an.fftSize); fd = new Float32Array(an.frequencyBinCount);
+    ring = new Float32Array(Math.round(sr * RING_S));
+    const sp = ac.createScriptProcessor(4096, 1, 1);
+    sp.onaudioprocess = e => {
+      const x = e.inputBuffer.getChannelData(0);
+      for (let i = 0; i < x.length; i++) { ring[ringPos] = x[i]; ringPos = (ringPos + 1) % ring.length; }
+      ringFilled = Math.min(ring.length, ringFilled + x.length);
+    };
+    src.connect(sp);
+    const mute = ac.createGain(); mute.gain.value = 0;   // keeps the processor running, plays nothing
+    sp.connect(mute); mute.connect(ac.destination);
+  } catch (e) {
+    stream?.getTracks().forEach(track => track.stop());
+    if (ac.state !== 'closed') await ac.close();
+    ac = undefined;
+    throw e;
+  }
 }
 
 /* ---------- sound analysis (plain signal processing, not AI) ---------- */
