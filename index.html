@@ -24,8 +24,12 @@
     opacity: 0; transition: opacity .8s; }
   #record { left: 0; right: 0; bottom: 16px; text-align: center; color: #8a8a8a; opacity: 0; transition: opacity 1.2s; }
   #records { top: 60px; left: 18px; right: 18px; max-height: 60vh; overflow: auto; color: #9a9a9a; display: none; }
-  #start { position: fixed; inset: 0; background: #000; display: flex; flex-direction: column;
-    align-items: center; justify-content: center; gap: 14px; cursor: pointer; text-align: center; padding: 24px; }
+  #start { position: fixed; inset: 0; background: #000; }
+  #start button { all: unset; box-sizing: border-box; position: absolute; inset: 0; width: 100%; height: 100%;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+    cursor: pointer; text-align: center; padding: 24px; touch-action: manipulation; }
+  #start button:focus-visible .a { text-decoration: underline; text-underline-offset: .25em; }
+  #start button:disabled { cursor: wait; }
   #start .a { font-size: 22px; font-weight: 300; letter-spacing: .02em; }
   #start .b { font-size: 12px; color: #7a7a7a; letter-spacing: .04em; max-width: 34em; line-height: 1.7; }
   #start.err .a { color: #c9c9c9; }
@@ -58,9 +62,11 @@
 <div class="ui" id="records"></div>
 
 <div id="start">
-  <div class="a">click to start</div>
-  <div class="b">The microphone is used live. No sound and no image is recorded or sent anywhere.<br>
-    Only a one-line record of each moment stays on this page, until you close it.</div>
+  <button id="startButton" type="button">
+    <span class="a">click to start</span>
+    <span class="b">The microphone is used live. No sound and no image is recorded or sent anywhere.<br>
+    Only a one-line record of each moment stays on this page, until you close it.</span>
+  </button>
 </div>
 
 <script>
@@ -578,13 +584,16 @@ addEventListener('keydown', e => {
   else if (k === 'd') $('#bDbg').click(); else if (k === 'c') $('#bCal').click(); else if (k === 'w') $('#bWhite').click();
 });
 
-$('#start').onclick = async () => {
+$('#startButton').onclick = async () => {
+  const button = $('#startButton');
+  button.disabled = true;
   try {
     await startAudio();
     $('#start').remove();
   } catch (e) {
     console.error(e);
     $('#start').classList.add('err');
+    button.disabled = false;
     $('#start .a').textContent = 'the microphone is not available';
     $('#start .b').textContent = 'Allow the microphone for this page in the browser (Chrome works best), then reload.';
   }
